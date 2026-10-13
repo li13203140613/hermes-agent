@@ -502,16 +502,60 @@ def _auth_file_path() -> Path:
     return path
 
 
-def _global_auth_file_path() -> Optional[Path]:
-    """Global-root auth.json in profile mode; None when profile and global root are the same dir.
+def _global_auth_provider_allowed(provider_id: Optional[str]) -> bool:
+    """Apply the legacy shared-credential policy when this install has one.
 
-    Read-only fallback path, so no pytest seat belt here (it lives on ``_auth_file_path()``)."""
+    Hermes v0.21.x has a generic global fallback for auth providers.  Existing
+    profiles can opt into the older explicit policy, which keeps the global
+    store limited to the configured provider and excluded profiles.
+    """
+    if not provider_id:
+        return True
+    try:
+        from hermes_cli.shared_credentials import (
+            has_shared_credentials_policy,
+            is_globally_shared_provider,
+        )
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root()
+        if not has_shared_credentials_policy(root):
+            return True
+        return is_globally_shared_provider(provider_id)
+    except Exception:
+        # A malformed policy must fail closed for a provider-specific read.
+        return False
+
+
+def _global_auth_file_path(provider_id: Optional[str] = None) -> Optional[Path]:
+    """Global-root auth.json in profile mode, subject to provider policy.
+
+    ``None`` preserves generic store operations; provider-specific resolution
+    passes its ID so explicit shared-credential policy can deny the fallback.
+    """
     try:
         from hermes_constants import get_default_hermes_root
         global_root = get_default_hermes_root()
     except Exception:
         return None
-    return None if _same_path(get_hermes_home(), global_root) else global_root / "auth.json"
+    if not _same_path(get_hermes_home(), global_root):
+        if not _global_auth_provider_allowed(provider_id):
+            return None
+        return global_root / "auth.json"
+    return None
+
+
+def _provider_global_auth_file_path(provider_id: str) -> Optional[Path]:
+    """Resolve a provider-aware global path while preserving test seams.
+
+    Older plugin/test seams monkeypatch the path helper with a zero-argument
+    callable. Keep those callers working while the production helper gains the
+    provider policy argument.
+    """
+    try:
+        return _global_auth_file_path(provider_id)
+    except TypeError:
+        return _global_auth_file_path()
 
 
 def _load_global_auth_store() -> dict[str, Any]:
@@ -833,8 +877,11 @@ def _load_provider_state_with_source(
     state = _provider_state_in(auth_store, provider_id)
     if state is not None:
         return state, _auth_file_path()
+    global_path = _provider_global_auth_file_path(provider_id)
+    if global_path is None:
+        return None, None
     global_state = _provider_state_in(_load_global_auth_store(), provider_id)
-    return (global_state, _global_auth_file_path()) if global_state is not None else (None, None)
+    return (global_state, global_path) if global_state is not None else (None, None)
 
 
 def _load_provider_state(auth_store: dict[str, Any], provider_id: str) -> Optional[dict[str, Any]]:
@@ -954,6 +1001,10 @@ def read_credential_pool(provider_id: Optional[str] = None) -> dict[str, Any]:
     pool = pool if isinstance(pool, dict) else {}
     global_pool = _load_global_auth_store().get("credential_pool")
     global_pool = global_pool if isinstance(global_pool, dict) else {}
+    global_pool = {
+        key: value for key, value in global_pool.items()
+        if _provider_global_auth_file_path(str(key)) is not None
+    }
 
     if provider_id is None:
         merged = dict(pool)
@@ -968,7 +1019,7 @@ def read_credential_pool(provider_id: Optional[str] = None) -> dict[str, Any]:
     provider_entries = pool.get(provider_id)
     if isinstance(provider_entries, list) and provider_entries:
         return list(provider_entries)
-    global_entries = global_pool.get(provider_id)
+    global_entries = global_pool.get(provider_id) if _provider_global_auth_file_path(provider_id) else None
     return list(global_entries) if isinstance(global_entries, list) else []
 
 
