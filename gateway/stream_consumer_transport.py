@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import time
 from typing import Any, Optional
 
@@ -21,6 +22,13 @@ logger = logging.getLogger("gateway.stream_consumer")
 # until the interval elapses, so honouring a 30s Telegram retry_after costs nothing but a
 # stale preview; anything longer is left to the strike counter and the fallback send path.
 _MAX_EDIT_BACKOFF_SECS = 30.0
+
+# ``feishu_quiz`` is an application-level envelope. The Feishu adapter turns
+# the complete envelope into an interactive card, so raw JSON must not be sent
+# during progressive streaming.
+_FEISHU_QUIZ_PREFIX_RE = re.compile(
+    r'^\s*\{\s*"type"\s*:\s*"feishu_quiz"(?:\s*,|\s*\})'
+)
 
 
 class StreamTransportMixin:
@@ -316,6 +324,10 @@ class StreamTransportMixin:
         last edit.  Transport order: native frame → draft frame → edit existing → first
         send; a transport returns None to fall through to the next."""
         text = self._clean_for_display(text)
+        # Hold the quiz envelope until it is complete; the final regular send
+        # is converted by the Feishu adapter into a Card 2.0 payload.
+        if not finalize and _FEISHU_QUIZ_PREFIX_RE.match(text):
+            return True
         # Stream-is-the-message draft frames must stay prefix-stable: a closing ```
         # on a mid-code-block frame makes frame N not a prefix of N+1 and the
         # connector re-appends the whole snapshot.  The final is still fence-closed.

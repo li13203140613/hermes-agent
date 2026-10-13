@@ -107,6 +107,28 @@ class TestFinalizeCapabilityGate:
         picky.edit_message.assert_called_once()
         assert picky.edit_message.call_args[1]["finalize"] is True
 
+    @pytest.mark.asyncio
+    async def test_feishu_quiz_envelope_is_held_until_final_send(self):
+        """Streaming must not expose a quiz envelope as raw JSON."""
+        adapter = MagicMock()
+        adapter.REQUIRES_EDIT_FINALIZE = False
+        adapter.send = AsyncMock(return_value=SimpleNamespace(
+            success=True, message_id="quiz-1",
+        ))
+        adapter.edit_message = AsyncMock()
+        adapter.MAX_MESSAGE_LENGTH = 4096
+        consumer = GatewayStreamConsumer(adapter, "chat_1")
+        quiz = '{"type":"feishu_quiz","question_id":"eng-1"}'
+
+        assert await consumer._send_or_edit(quiz) is True
+        adapter.send.assert_not_called()
+        adapter.edit_message.assert_not_called()
+
+        assert await consumer._send_or_edit(quiz, finalize=True) is True
+        adapter.send.assert_awaited_once_with(
+            chat_id="chat_1", content=quiz, reply_to=None, metadata={"notify": True},
+        )
+
 
 class TestEditMessageFinalizeSignature:
     """Every concrete platform adapter must accept the ``finalize`` kwarg.

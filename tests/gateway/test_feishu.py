@@ -100,6 +100,44 @@ class TestFeishuMessageNormalization(unittest.TestCase):
             "Build Failed\nService: payments-api\nBranch: main\nView Logs\nRetry\nActions: View Logs, Retry",
         )
 
+
+class TestFeishuQuizCardOutboundPayload(unittest.TestCase):
+    @patch.dict(os.environ, {
+        "FEISHU_APP_ID": "cli_app",
+        "FEISHU_APP_SECRET": "secret_app",
+    }, clear=True)
+    def test_build_outbound_payload_renders_quiz_as_card_2(self):
+        """A valid quiz envelope must never take the raw-text path."""
+        from gateway.config import PlatformConfig
+        from plugins.platforms.feishu.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        quiz = {
+            "type": "feishu_quiz",
+            "question_id": "eng-20260801-landing-page",
+            "title": "词砚小测｜第 1 题",
+            "question": "单词：landing page\n\n它最常见的意思是？",
+            "options": [
+                {"label": "A. 着陆机场", "answer": "A"},
+                {"label": "B. 落地页", "answer": "B"},
+                {"label": "C. 首页导航栏", "answer": "C"},
+                {"label": "D. 搜索排名", "answer": "D"},
+            ],
+            "correct_answer": "B",
+            "explanation": "landing page = 落地页。",
+        }
+
+        msg_type, payload = adapter._build_outbound_payload(json.dumps(quiz, ensure_ascii=False))
+
+        self.assertEqual(msg_type, "interactive")
+        card = json.loads(payload)
+        self.assertEqual(card["schema"], "2.0")
+        self.assertEqual(card["header"]["title"]["content"], "词砚小测｜第 1 题")
+        buttons = [element for element in card["body"]["elements"] if element["tag"] == "button"]
+        self.assertEqual(len(buttons), 4)
+        self.assertEqual(buttons[1]["behaviors"][0]["value"]["feishu_quiz_answer"], "B")
+
+
 class TestFeishuAdapterMessaging(unittest.TestCase):
 
     def test_disconnect_sends_websocket_close_frame(self):

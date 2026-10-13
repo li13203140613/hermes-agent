@@ -481,6 +481,98 @@ def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
     return rows or [[{"tag": "md", "text": content}]]
 
 
+def _build_feishu_quiz_card_payload(content: str) -> Optional[str]:
+    """Convert the strict ``feishu_quiz`` envelope to a Feishu Card 2.0."""
+    try:
+        quiz = json.loads(content)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(quiz, dict) or quiz.get("type") != "feishu_quiz":
+        return None
+
+    question_id = quiz.get("question_id")
+    title = quiz.get("title")
+    question = quiz.get("question")
+    options = quiz.get("options")
+    correct_answer = quiz.get("correct_answer")
+    explanation = quiz.get("explanation")
+    if not all(isinstance(value, str) and value.strip() for value in (
+        question_id, title, question, correct_answer, explanation,
+    )):
+        return None
+    if not isinstance(options, list) or len(options) != 4:
+        return None
+
+    normalized_options: list[dict[str, str]] = []
+    answers: list[str] = []
+    for option in options:
+        if not isinstance(option, dict):
+            return None
+        label = option.get("label")
+        answer = option.get("answer")
+        if not isinstance(label, str) or not label.strip() or not isinstance(answer, str) or not answer.strip():
+            return None
+        normalized_options.append({"label": label.strip(), "answer": answer.strip()})
+        answers.append(answer.strip())
+    if answers != ["A", "B", "C", "D"] or correct_answer.strip() not in answers:
+        return None
+
+    first_question_line = next((line.strip() for line in question.splitlines() if line.strip()), "")
+    word = first_question_line.removeprefix("单词：").strip()
+    summary = f"单词小测：{word}" if word else "单词小测"
+    card = {
+        "schema": "2.0",
+        "config": {
+            "update_multi": True,
+            "width_mode": "default",
+            "summary": {"content": summary},
+        },
+        "header": {
+            "title": {"tag": "plain_text", "content": title.strip()},
+            "subtitle": {"tag": "plain_text", "content": "选择一个答案，词砚会继续讲解"},
+            "template": "blue",
+            "icon": {"tag": "standard_icon", "token": "ai-common_colorful"},
+        },
+        "body": {
+            "direction": "vertical",
+            "padding": "12px 12px 20px 12px",
+            "vertical_spacing": "8px",
+            "elements": [
+                {
+                    "tag": "interactive_container",
+                    "element_id": "quiz_question",
+                    "has_border": True,
+                    "border_color": "blue-100",
+                    "corner_radius": "8px",
+                    "background_style": "blue-50",
+                    "padding": "12px",
+                    "elements": [{"tag": "markdown", "content": question.strip()}],
+                },
+                *[
+                    {
+                        "tag": "button",
+                        "element_id": f"quiz_{option['answer'].lower()}",
+                        "text": {"tag": "plain_text", "content": option["label"]},
+                        "type": "default",
+                        "width": "fill",
+                        "behaviors": [{
+                            "type": "callback",
+                            "value": {
+                                "feishu_quiz_answer": option["answer"],
+                                "question_id": question_id.strip(),
+                                "correct_answer": correct_answer.strip(),
+                                "explanation": explanation.strip(),
+                            },
+                        }],
+                    }
+                    for option in normalized_options
+                ],
+            ],
+        },
+    }
+    return json.dumps(card, ensure_ascii=False)
+
+
 def parse_feishu_post_payload(
     payload: Any, *, mentions_map: Optional[dict[str, FeishuMentionRef]] = None,
 ) -> FeishuPostParseResult:
@@ -3618,6 +3710,9 @@ class FeishuAdapter(BasePlatformAdapter):
 
     # --- Outbound payload construction and send pipeline ---
     def _build_outbound_payload(self, content: str, *, prefer_post: bool = False) -> tuple[str, str]:
+        quiz_card_payload = _build_feishu_quiz_card_payload(content)
+        if quiz_card_payload is not None:
+            return "interactive", quiz_card_payload
         # Feishu clients render markdown tables inside ``post`` ``md`` elements natively, so tables
         # take the common markdown path (no text downgrade). ``prefer_post`` lets ``send`` keep every
         # chunk of a split markdown reply as ``post`` even when a chunk alone looks like prose.
