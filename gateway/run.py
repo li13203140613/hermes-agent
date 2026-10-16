@@ -4209,6 +4209,10 @@ class GatewayRunner(
         # True keeps CLI/unknown paths working; stateless adapters (api_server) declare False.
         _adapter = (getattr(self, "adapters", None) or {}).get(context.source.platform)
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
+        # Bind the configured gateway working directory into the per-turn context.
+        # Without this, prompt/context-file construction can fall back to the
+        # gateway launch directory even when terminal.cwd is set for the profile.
+        _cwd = os.environ.get("TERMINAL_CWD", "")
         return set_session_vars(
             platform=context.source.platform.value,
             chat_id=context.source.chat_id,
@@ -4223,6 +4227,7 @@ class GatewayRunner(
             session_key=context.session_key,
             message_id=str(context.source.message_id) if context.source.message_id else "",
             profile=getattr(context.source, "profile", "") or "",
+            cwd=_cwd,
             async_delivery=_async_delivery,
             cron_session="")
 
