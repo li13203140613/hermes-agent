@@ -31,4 +31,6 @@ def build_memory_parser(subparsers, *, cmd_memory: Callable) -> None:
     _reset_parser.add_argument(
         "--target", choices=["all", "memory", "user"], default="all",
         help="Which store to reset: 'all' (default), 'memory', or 'user'")
+    from hermes_cli.memory_candidates import register_candidate_parser
+    register_candidate_parser(memory_sub)
     memory_parser.set_defaults(func=cmd_memory)
