@@ -150,13 +150,72 @@ class MemoryStore:
     _MAX_CONSOLIDATION_FAILURES_PER_TURN = 3
 
     def __init__(self, memory_char_limit: int = 2200, user_char_limit: int = 1375, *,
-                 memory_enabled: bool = True, user_profile_enabled: bool = True):
+                 memory_enabled: bool = True, user_profile_enabled: bool = True,
+                 candidate_store=None):
         self.memory_entries: list[str] = []
         self.user_entries: list[str] = []
         self.memory_char_limit, self.user_char_limit = memory_char_limit, user_char_limit
         self.memory_enabled, self.user_profile_enabled = memory_enabled, user_profile_enabled
+        # CandidateStore is injected by the live agent; lazy import/creation keeps
+        # this low-level store compatible with the CLI and avoids an import cycle.
+        self.candidate_store = candidate_store
         self._system_prompt_snapshot: dict[str, str] = {"memory": "", "user": ""}
         self._consolidation_failures = 0  # per turn; reset by reset_consolidation_failures()
+
+    def _candidate_store(self):
+        if self.candidate_store is None:
+            from tools.memory_candidates import CandidateStore
+            from tools.memory_tool import get_memory_dir
+            self.candidate_store = CandidateStore(get_memory_dir() / "candidates")
+        return self.candidate_store
+
+    @staticmethod
+    def _validate_write_mode(write_mode: str) -> Optional[dict[str, Any]]:
+        if write_mode not in {"direct", "candidate"}:
+            return _error(f"Invalid memory write mode: {write_mode}", "invalid_args")
+        return None
+
+    @staticmethod
+    def _candidate_metadata(provenance: Optional[dict[str, Any]], *, action: str,
+                            target: str, match_text: Optional[str] = None) -> dict[str, Any]:
+        metadata = dict(provenance or {})
+        source = {key: metadata.get(key) for key in ("session_id", "turn", "evidence_excerpt")}
+        source = {key: value for key, value in source.items() if value not in {None, ""}}
+        return {
+            "target": target,
+            "action": action,
+            "source": source,
+            "reason": metadata.get("reason", "Proposed by the assistant for review."),
+            "confidence": metadata.get("confidence", "medium"),
+            "created_by": metadata.get("write_origin", "assistant_tool"),
+            "match_text": match_text,
+        }
+
+    def _stage_candidate(self, *, target: str, action: str, proposed_content: str,
+                         provenance: Optional[dict[str, Any]], match_text: Optional[str] = None,
+                         operations: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+        metadata = dict(provenance or {})
+        try:
+            import json
+            if (metadata_error := _scan_memory_content(json.dumps(metadata, ensure_ascii=False))):
+                return _error(metadata_error, "scan_blocked")
+            values = self._candidate_metadata(metadata, action=action, target=target, match_text=match_text)
+            record = self._candidate_store().create(
+                proposed_content=proposed_content,
+                operations=operations,
+                **values,
+            )
+        except (TypeError, ValueError, OSError, RuntimeError) as exc:
+            logger.warning("Unable to stage memory candidate: %s", exc)
+            return _error(f"Unable to stage memory candidate: {exc}", "stage_failed")
+        return {
+            "success": True,
+            "status": "pending",
+            "candidate_id": record["id"],
+            "target": target,
+            "action": action,
+            "message": "Memory write staged for approval.",
+        }
 
     # Per-turn counter of failed at-capacity consolidation attempts; reset at each turn boundary by
     # reset_consolidation_failures() (#42405).
@@ -331,8 +390,11 @@ class MemoryStore:
             extra_fields = result[2] if len(result) > 2 else {}
             return self._success_response(target, result[1], **extra_fields)
 
-    def add(self, target: str, content: str) -> dict[str, Any]:
+    def add(self, target: str, content: str, *, write_mode: str = "direct",
+            provenance: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Append a new entry. Returns error if it would exceed the char limit."""
+        if (mode_error := self._validate_write_mode(write_mode)) is not None:
+            return mode_error
         content = content.strip()
         if not content:
             return _error("Content cannot be empty.", "missing_content")
@@ -349,16 +411,24 @@ class MemoryStore:
                     f"would exceed the limit by {new_total - limit:,} chars. Retry as ONE 'operations' batch that "
                     f"removes or shortens (replace) stale entries from current_entries below to free at least "
                     f"{new_total - limit:,} chars AND adds this entry — the limit is checked only on the batch result."))
+            if write_mode == "candidate":
+                return self._stage_candidate(
+                    target=target, action="add", proposed_content=content,
+                    provenance=provenance,
+                )
             return entries + [content], "Entry added."
         # Append-only: skip the drift guard (appending never clobbers foreign
         # content) but still refuse a failed read — add rewrites the WHOLE file.
         return self._mutate(target, _add, skip_drift=True)
 
     def replace(self, target: str, old_text: str, new_content: str,
-                matched_entry: Optional[str] = None) -> dict[str, Any]:
+                matched_entry: Optional[str] = None, *, write_mode: str = "direct",
+                provenance: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Find the entry containing old_text (whole-entry exact match first) and
         replace the WHOLE entry with new_content — old_text only locates the entry;
         the matched span is not spliced into it."""
+        if (mode_error := self._validate_write_mode(write_mode)) is not None:
+            return mode_error
         new_content = new_content.strip()
         if not old_text.strip():
             return _error("old_text cannot be empty.", "missing_old_text")
@@ -366,13 +436,18 @@ class MemoryStore:
             return _error("new_content cannot be empty. Use 'remove' to delete entries.", "missing_content")
         if scan_error := _scan_memory_content(new_content):
             return _error(scan_error, "scan_blocked")
-        return self._edit(target, old_text.strip(), new_content, matched_entry)
+        return self._edit(target, old_text.strip(), new_content, matched_entry,
+                          write_mode=write_mode, provenance=provenance)
 
-    def remove(self, target: str, old_text: str, matched_entry: Optional[str] = None) -> dict[str, Any]:
+    def remove(self, target: str, old_text: str, matched_entry: Optional[str] = None, *, write_mode: str = "direct",
+               provenance: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Remove the entry containing old_text substring."""
+        if (mode_error := self._validate_write_mode(write_mode)) is not None:
+            return mode_error
         if not old_text.strip():
             return _error("old_text cannot be empty.", "missing_old_text")
-        return self._edit(target, old_text.strip(), None, matched_entry)
+        return self._edit(target, old_text.strip(), None, matched_entry,
+                          write_mode=write_mode, provenance=provenance)
 
     def _locate(self, entries: list[str], old_text: str, verb: str, matched_entry: Optional[str] = None):
         """Index of the entry *old_text* selects, or the error dict the edit returns. A write
@@ -400,12 +475,27 @@ class MemoryStore:
         return self._mutate(target, _resolve, skip_drift=True)
 
     def _edit(self, target: str, old_text: str, new_content: Optional[str],
-              matched_entry: Optional[str] = None) -> dict[str, Any]:
+              matched_entry: Optional[str] = None, *, write_mode: str = "direct",
+              provenance: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Locked replace (``new_content`` set) or remove (None) of the entry matching *old_text*."""
         def _apply(entries, limit):
             idx = self._locate(entries, old_text, "replace" if new_content else "remove", matched_entry)
             if isinstance(idx, dict):
                 return idx
+            if write_mode == "candidate":
+                proposed_entries = entries[:idx] + ([] if new_content is None else [new_content]) + entries[idx + 1:]
+                new_total = len(ENTRY_DELIMITER.join(proposed_entries))
+                if new_total > limit:
+                    return self._failure_with_entries(target, (
+                        f"Replacement {_over_limit(new_total, limit)}. Shorten the proposed content "
+                        "before staging it."))
+                return self._stage_candidate(
+                    target=target,
+                    action="replace" if new_content else "remove",
+                    proposed_content=new_content or "",
+                    provenance=provenance,
+                    match_text=entries[idx],
+                )
             replaced = entries[:idx] + ([] if new_content is None else [new_content]) + entries[idx + 1:]
             if new_content is None:
                 return replaced, "Entry removed.", {"removed_entry": entries[idx]}
@@ -468,6 +558,35 @@ class MemoryStore:
         would; on success ``{"success": True, "matched_entries": [...]}`` — per op, the FULL
         entry its replace/remove selects now (None for add), in batch order."""
         return self._batch(target, operations, commit=False)
+
+    def stage_batch_candidate(self, target: str, operations: list[dict[str, Any]], *,
+                              provenance: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Stage a whole batch as one reviewable candidate.
+
+        The candidate keeps the exact pinned entries returned by the same dry-run
+        used by ``apply_batch``.  Approval therefore calls ``apply_batch`` once and
+        preserves its all-or-nothing semantics; a stale member conflicts the whole
+        candidate instead of partially applying the batch.
+        """
+        if (mode_error := self._validate_write_mode("candidate")) is not None:
+            return mode_error
+        resolved = self.resolve_batch_entries(target, operations)
+        if not resolved.get("success"):
+            return resolved
+        matched = resolved.get("matched_entries") or []
+        pinned = []
+        for op, matched_entry in zip(operations, matched):
+            item = dict(op or {})
+            if matched_entry is not None:
+                item["matched_entry"] = matched_entry
+            pinned.append(item)
+        return self._stage_candidate(
+            target=target,
+            action="batch",
+            proposed_content="",
+            provenance=provenance,
+            operations=pinned,
+        )
 
     def _batch(self, target: str, operations: list[dict[str, Any]], *, commit: bool) -> dict[str, Any]:
         if not operations:

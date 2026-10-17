@@ -213,7 +213,8 @@ def _background_delete_gate(store, action, operations, target="memory", content=
 
 def memory_tool(action: str | None = None, target: str = "memory", content: str | None = None, old_text: str | None = None,
                 new_text: str | None = None, operations: Optional[list[dict[str, Any]]] = None,
-                store: Optional[MemoryStore] = None) -> str:
+                store: Optional[MemoryStore] = None, write_mode: str = "direct",
+                provenance: Optional[dict[str, Any]] = None) -> str:
     """Tool entry point; returns a JSON string. Single op (action + content/old_text)
     or batch (``operations``, atomic against the final budget). ``new_text``
     aliases ``content`` -- for 'replace' both mean the COMPLETE new entry (the
@@ -222,7 +223,10 @@ def memory_tool(action: str | None = None, target: str = "memory", content: str 
         return tool_error("Memory is not available. It may be disabled in config or this environment.", success=False)
     token = FAILURE_CLASS.set("other")
     try:
-        outcome, result = _memory_tool(action, target, content, old_text, new_text, operations, store)
+        outcome, result = _memory_tool(
+            action, target, content, old_text, new_text, operations, store,
+            write_mode=write_mode, provenance=provenance,
+        )
         failure_class = "none" if outcome == "success" else FAILURE_CLASS.get()
     finally:
         FAILURE_CLASS.reset(token)
@@ -240,19 +244,24 @@ def _invalid(message: str) -> tuple[str, str]:
     return "rejected", tool_error(message, success=False)
 
 
-def _memory_tool(action, target, content, old_text, new_text, operations, store) -> tuple[str, str]:
+def _memory_tool(action, target, content, old_text, new_text, operations, store, *,
+                 write_mode: str = "direct", provenance: Optional[dict[str, Any]] = None) -> tuple[str, str]:
     """``(outcome, result_json)``: ``rejected`` when refused or held before touching the store."""
     # An omitted optional string can arrive as "" (#90468): let the new_text alias fill it.
     if not content and new_text:
         content = new_text
     # Strict providers send JSON null for optional fields; treat as omitted.
     target = "memory" if target is None else target
+    if write_mode not in {"direct", "candidate"}:
+        return _invalid(f"Invalid memory write mode: {write_mode}")
     target_error = _memory_target_error(store, target)
     if target_error is not None:
         return "rejected", json.dumps(target_error)
     if operations:
         if not isinstance(operations, list):
             return _invalid("operations must be a list of {action, content?, old_text?} objects.")
+        if write_mode == "candidate":
+            return _applied(store.stage_batch_candidate(target, operations, provenance=provenance))
         denied = _background_delete_gate(store, action, operations, target)
         if denied is not None:
             return "rejected", denied
@@ -272,8 +281,21 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
         )
     if action not in _STORE_ACTIONS:
         return _invalid(f"Unknown action '{action}'. Use: add, replace, remove")
-    invalid = (_validate_single_op(store, action, target, content, old_text)
-               or _background_delete_gate(store, action, None, target, content, old_text)
+    invalid = _validate_single_op(store, action, target, content, old_text)
+    if invalid is not None:
+        return "rejected", invalid
+    if write_mode == "candidate":
+        # The v0.21.7 store accepts governance kwargs on its native operations;
+        # dispatch explicitly so the candidate path never touches the legacy
+        # write_approval pending directory.
+        if action == "add":
+            result = store.add(target, content or "", write_mode="candidate", provenance=provenance)
+        elif action == "replace":
+            result = store.replace(target, old_text or "", content or "", write_mode="candidate", provenance=provenance)
+        else:
+            result = store.remove(target, old_text or "", write_mode="candidate", provenance=provenance)
+        return _applied(result)
+    invalid = (_background_delete_gate(store, action, None, target, content, old_text)
                or _apply_write_gate(store, action, target, content, old_text))
     if invalid is not None:
         return "rejected", invalid

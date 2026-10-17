@@ -17,6 +17,40 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from tools.arg_coercion import coerce_tool_args
 
 
+def _memory_write_mode(agent) -> str:
+    if getattr(agent, "_memory_write_context", "foreground") == "background_review":
+        return "candidate"
+    if getattr(agent, "_memory_write_explicit_authorized", False):
+        return "direct"
+    return "candidate"
+
+
+def _memory_write_provenance(agent, ctx: InlineToolContext) -> dict[str, Any]:
+    try:
+        metadata = agent._build_memory_write_metadata(
+            task_id=ctx.effective_task_id, tool_call_id=ctx.tool_call_id,
+        )
+    except Exception:
+        metadata = {
+            "write_origin": getattr(agent, "_memory_write_origin", "assistant_tool"),
+            "execution_context": getattr(agent, "_memory_write_context", "foreground"),
+            "session_id": getattr(agent, "session_id", "") or "",
+            "platform": getattr(agent, "platform", "") or "cli",
+            "tool_name": "memory",
+        }
+    metadata.setdefault("session_id", getattr(agent, "session_id", "") or "")
+    metadata.setdefault("platform", getattr(agent, "platform", "") or "cli")
+    evidence = " ".join((getattr(agent, "_current_user_message", "") or "").split())[:500]
+    explicit = bool(getattr(agent, "_memory_write_explicit_authorized", False))
+    metadata.update({
+        "turn": getattr(agent, "_user_turn_count", 0),
+        "evidence_excerpt": evidence,
+        "reason": "Explicit user memory-save request." if explicit else "Proposed by the assistant for review.",
+        "confidence": "high" if explicit else "medium",
+    })
+    return metadata
+
+
 def tool_hook_ids(agent, effective_task_id: str, tool_call_id: Optional[str]) -> dict[str, str]:
     """Identity kwargs every tool hook/middleware call carries (all coerced to ``""``)."""
     return {
@@ -140,6 +174,8 @@ def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
 
 
 def _memory(agent, args: dict, ctx: InlineToolContext) -> Any:
+    write_mode = _memory_write_mode(agent)
+    provenance = _memory_write_provenance(agent, ctx)
     result = _call_tool(
         "tools.memory_tool", "memory_tool", args,
         (
@@ -147,6 +183,8 @@ def _memory(agent, args: dict, ctx: InlineToolContext) -> Any:
             ("old_text", "old_text"), ("new_text", "new_text"), ("operations", "operations"),
         ),
         store=agent._memory_store,
+        write_mode=write_mode,
+        provenance=provenance,
     )
     # Mirror built-in memory writes to external providers; gating lives in
     # MemoryManager.notify_memory_tool_write.

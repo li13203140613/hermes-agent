@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - POSIX path
 logger = logging.getLogger(__name__)
 
 _VALID_TARGETS = {"memory", "user"}
-_VALID_ACTIONS = {"add", "replace", "remove"}
+_VALID_ACTIONS = {"add", "replace", "remove", "batch"}
 _VALID_CONFIDENCE = {"low", "medium", "high"}
 _VALID_STATUSES = {"pending", "approved", "applied", "rejected", "superseded", "conflict"}
 _ALLOWED_TRANSITIONS = {
@@ -115,12 +115,15 @@ class CandidateStore:
         created_by: str,
         match_text: Optional[str],
         status: str,
+        operations: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         self._validate_common(target, action, confidence)
         if status not in _VALID_STATUSES:
             raise ValueError(f"Invalid candidate status: {status}")
-        if not proposed_content and action != "remove":
+        if not proposed_content and action not in {"remove", "batch"}:
             raise ValueError("Candidate proposed_content cannot be empty")
+        if action == "batch" and not operations:
+            raise ValueError("Batch candidate operations cannot be empty")
         now = _utc_now()
         return {
             "schema_version": 1,
@@ -139,6 +142,7 @@ class CandidateStore:
             "reviewed_at": now if status != "pending" else None,
             "applied_at": now if status == "applied" else None,
             "status_reason": reason.strip() if status != "pending" else "",
+            **({"operations": list(operations)} if action == "batch" else {}),
         }
 
     def create(
@@ -152,6 +156,7 @@ class CandidateStore:
         confidence: str,
         created_by: str,
         match_text: Optional[str] = None,
+        operations: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         record = self._new_record(
             target=target,
@@ -163,6 +168,7 @@ class CandidateStore:
             created_by=created_by,
             match_text=match_text,
             status="pending",
+            operations=operations,
         )
         self._append_event(record)
         return {**record, "success": True}

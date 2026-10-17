@@ -75,15 +75,28 @@ def _apply_candidate(candidate_store: CandidateStore, candidate: dict, reason: s
     the same CLI behavior while retaining the append-only candidate event.
     """
     store = _memory_store(candidate_store)
+    action = candidate.get("action")
     native_apply = getattr(store, "apply_candidate", None)
-    if callable(native_apply):
+    if action != "batch" and callable(native_apply):
         return native_apply(candidate["id"], reason=reason)
 
-    action = candidate.get("action")
     target = candidate.get("target")
     content = candidate.get("proposed_content") or ""
     match_text = candidate.get("match_text") or ""
-    if action == "add":
+    if action == "batch":
+        result = store.apply_batch(target, candidate.get("operations") or [])
+        if not result.get("success"):
+            conflict = candidate_store.transition(
+                candidate["id"], "conflict",
+                reason=result.get("error", "Batch candidate no longer applies."),
+            )
+            return {
+                **result,
+                "status": "conflict",
+                "candidate_id": candidate["id"],
+                "transition": conflict,
+            }
+    elif action == "add":
         result = store.add(target, content)
     elif action == "replace":
         try:
@@ -120,6 +133,8 @@ def _print_candidate(candidate: dict) -> None:
     print(f"Created: {candidate['created_at']}")
     print(f"Reason: {candidate['reason']}")
     print(f"Proposed content: {candidate['proposed_content']}")
+    if candidate.get("action") == "batch":
+        print(f"Operations: {len(candidate.get('operations') or [])}")
     if candidate.get("match_text"):
         print(f"Match text: {candidate['match_text']}")
     source = candidate.get("source") or {}
@@ -200,6 +215,9 @@ def dispatch_candidate_command(args: argparse.Namespace) -> int:
     if result.get("success"):
         print(f"Candidate {candidate_id}: {result.get('status', command)}")
         return 0
+    if result.get("status") == "conflict":
+        print(f"Candidate {candidate_id}: conflict — {result.get('error', 'candidate no longer applies.')}")
+        return 1
     print(f"Candidate {candidate_id} failed: {result.get('error', 'unknown error')}")
     return 1
 

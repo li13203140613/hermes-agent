@@ -1078,6 +1078,19 @@ def build_turn_context(
     if isinstance(persist_user_message, str):
         persist_user_message = sanitize_surrogates(persist_user_message)
 
+    # Memory writes are candidate-first unless the user explicitly asks to
+    # remember something.  This state is turn-scoped so a cached gateway agent
+    # cannot carry authorization into the next message.
+    agent._current_user_message = user_message if isinstance(user_message, str) else ""
+    normalized_memory_request = " ".join(agent._current_user_message.casefold().split())
+    agent._memory_write_explicit_authorized = any(
+        phrase in normalized_memory_request
+        for phrase in (
+            "记住", "保存到长期记忆", "写入长期记忆", "以后按这个执行",
+            "remember this", "save this to memory", "store this in memory",
+        )
+    )
+
     effective_task_id, turn_id = _bind_turn_identity(
         agent, task_id, stream_callback, persist_user_message,
         persist_user_timestamp, persist_user_platform_id,

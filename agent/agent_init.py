@@ -604,6 +604,8 @@ _SESSION_STATE: dict[str, Any] = {
     "_codex_reasoning_replay_rejected": False,
     "_memory_write_origin": "assistant_tool",
     "_memory_write_context": "foreground",
+    "_current_user_message": "",
+    "_memory_write_explicit_authorized": False,
     # Cached system prompt (built once, rebuilt on compression) + its cross-session-stable
     # prefix, kept separately only to place an early cache marker.
     "_cached_system_prompt": None,
@@ -1318,6 +1320,7 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
             from tools.memory_tool import (
                 MemoryStore, get_builtin_memory_config, get_builtin_memory_store_flags,
             )
+            from tools.memory_candidates import CandidateStore
             mem_config = get_builtin_memory_config(_agent_cfg)
             agent._memory_enabled, agent._user_profile_enabled = get_builtin_memory_store_flags(
                 _agent_cfg
@@ -1329,6 +1332,7 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
                     user_char_limit=mem_config.get("user_char_limit", 1375),
                     memory_enabled=agent._memory_enabled,
                     user_profile_enabled=agent._user_profile_enabled,
+                    candidate_store=CandidateStore(),
                 )
                 agent._memory_store.load_from_disk()
 
