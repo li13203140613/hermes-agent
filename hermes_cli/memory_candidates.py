@@ -151,7 +151,8 @@ def dispatch_candidate_command(args: argparse.Namespace) -> int:
         else:
             result = _apply_candidate(candidate_store.get(candidate_id) or candidate, reason)
     else:
-        result = candidate_store.transition(candidate_id, command, reason=reason)
+        status = {"reject": "rejected", "supersede": "superseded"}.get(command, command)
+        result = candidate_store.transition(candidate_id, status, reason=reason)
     if result.get("success"):
         print(f"Candidate {candidate_id}: {result.get('status', command)}")
         return 0
