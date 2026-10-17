@@ -1,4 +1,4 @@
-"""Review built-in Hermes memory candidates from the active profile."""
+"""CLI review commands for built-in long-term memory candidates."""
 
 from __future__ import annotations
 
@@ -9,11 +9,14 @@ from tools.memory_tool import MemoryStore, get_memory_dir
 
 
 def register_candidate_parser(memory_subparsers) -> argparse.ArgumentParser:
+    """Register ``hermes memory candidates`` under an existing subparser."""
     candidate_parser = memory_subparsers.add_parser(
-        "candidates", help="Review pending long-term memory candidates"
+        "candidates",
+        help="Review pending long-term memory candidates",
     )
     candidate_sub = candidate_parser.add_subparsers(
-        dest="candidate_command", required=True
+        dest="candidate_command",
+        required=True,
     )
     candidate_list = candidate_sub.add_parser("list", help="List candidates")
     candidate_list.add_argument(
@@ -34,6 +37,69 @@ def register_candidate_parser(memory_subparsers) -> argparse.ArgumentParser:
         action.add_argument("--reason", required=True)
         action.add_argument("--yes", action="store_true")
     return candidate_parser
+
+
+def _candidate_store() -> CandidateStore:
+    return CandidateStore(get_memory_dir() / "candidates")
+
+
+def _memory_store(candidate_store: CandidateStore) -> MemoryStore:
+    """Build the active release's MemoryStore without version-specific wiring."""
+    try:
+        store = MemoryStore(candidate_store=candidate_store)
+    except TypeError:
+        # v0.21.7 moved MemoryStore to memory_tool_store and removed the
+        # candidate_store constructor argument.  The candidate log remains
+        # shared; only the write adapter differs between the two source lines.
+        try:
+            from hermes_cli.config import load_config
+
+            memory_config = (load_config() or {}).get("memory") or {}
+            store = MemoryStore(
+                memory_char_limit=int(memory_config.get("memory_char_limit", 2200)),
+                user_char_limit=int(memory_config.get("user_char_limit", 1375)),
+                memory_enabled=bool(memory_config.get("memory_enabled", True)),
+                user_profile_enabled=bool(memory_config.get("user_profile_enabled", True)),
+            )
+        except Exception:
+            store = MemoryStore()
+    store.load_from_disk()
+    return store
+
+
+def _apply_candidate(candidate_store: CandidateStore, candidate: dict, reason: str) -> dict:
+    """Apply with the native conflict-safe path when available.
+
+    The workspace MemoryStore owns candidate conflict checks and backups.  The
+    v0.21.7 MemoryStore exposes only add/replace/remove, so this adapter keeps
+    the same CLI behavior while retaining the append-only candidate event.
+    """
+    store = _memory_store(candidate_store)
+    native_apply = getattr(store, "apply_candidate", None)
+    if callable(native_apply):
+        return native_apply(candidate["id"], reason=reason)
+
+    action = candidate.get("action")
+    target = candidate.get("target")
+    content = candidate.get("proposed_content") or ""
+    match_text = candidate.get("match_text") or ""
+    if action == "add":
+        result = store.add(target, content)
+    elif action == "replace":
+        try:
+            result = store.replace(target, match_text, content, matched_entry=match_text)
+        except TypeError:
+            result = store.replace(target, match_text, content)
+    elif action == "remove":
+        try:
+            result = store.remove(target, match_text, matched_entry=match_text)
+        except TypeError:
+            result = store.remove(target, match_text)
+    else:
+        return {"success": False, "error": f"Unsupported candidate action: {action}"}
+    if not result.get("success"):
+        return result
+    return candidate_store.transition(candidate["id"], "applied", reason=reason)
 
 
 def _confirm(args: argparse.Namespace, prompt: str) -> bool:
@@ -59,48 +125,14 @@ def _print_candidate(candidate: dict) -> None:
     source = candidate.get("source") or {}
     if source:
         print(f"Obsidian source: {source.get('obsidian_source_ref', '')}")
+        print(f"Source session: {source.get('session_id', '')}")
+        print(f"Source turn: {source.get('turn', '')}")
         print(f"Evidence: {source.get('evidence_excerpt', '')}")
 
 
-def _memory_store() -> MemoryStore:
-    try:
-        from hermes_cli.config import load_config
-
-        memory_config = (load_config() or {}).get("memory") or {}
-        return MemoryStore(
-            memory_char_limit=int(memory_config.get("memory_char_limit", 2200)),
-            user_char_limit=int(memory_config.get("user_char_limit", 1375)),
-            memory_enabled=bool(memory_config.get("memory_enabled", True)),
-            user_profile_enabled=bool(memory_config.get("user_profile_enabled", True)),
-        )
-    except Exception:
-        return MemoryStore()
-
-
-def _apply_candidate(candidate: dict, reason: str) -> dict:
-    store = _memory_store()
-    action = candidate.get("action")
-    target = candidate.get("target")
-    content = candidate.get("proposed_content") or ""
-    match_text = candidate.get("match_text") or ""
-    if action == "add":
-        result = store.add(target, content)
-    elif action == "replace":
-        result = store.replace(target, match_text, content)
-    elif action == "remove":
-        result = store.remove(target, match_text)
-    else:
-        return {"success": False, "error": f"Unsupported candidate action: {action}"}
-    if not result.get("success"):
-        return result
-    updated = CandidateStore(get_memory_dir() / "candidates").transition(
-        candidate["id"], "applied", reason=reason
-    )
-    return updated if updated.get("success") else updated
-
-
 def dispatch_candidate_command(args: argparse.Namespace) -> int:
-    candidate_store = CandidateStore(get_memory_dir() / "candidates")
+    """Dispatch one candidate review command and return a process-style code."""
+    candidate_store = _candidate_store()
     command = getattr(args, "candidate_command", None)
     if command == "list":
         records = candidate_store.list(
@@ -131,8 +163,12 @@ def dispatch_candidate_command(args: argparse.Namespace) -> int:
     if not reason:
         print("A non-empty --reason is required.")
         return 2
-    if candidate.get("status") != "pending":
-        print(f"Candidate {candidate_id} is {candidate.get('status')}; only pending candidates can be reviewed.")
+    allowed_statuses = {"pending", "approved"} if command == "approve" else {"pending"}
+    if candidate.get("status") not in allowed_statuses:
+        print(
+            f"Candidate {candidate_id} is {candidate.get('status')}; "
+            f"only {', '.join(sorted(allowed_statuses))} candidates can be reviewed."
+        )
         return 1
 
     target_path = get_memory_dir() / ("USER.md" if candidate["target"] == "user" else "MEMORY.md")
@@ -145,16 +181,25 @@ def dispatch_candidate_command(args: argparse.Namespace) -> int:
         return 0
 
     if command == "approve":
-        reviewed = candidate_store.transition(candidate_id, "approved", reason=reason)
+        if candidate.get("status") == "pending":
+            reviewed = candidate_store.transition(candidate_id, "approved", reason=reason)
+        else:
+            reviewed = {"success": True}
         if not reviewed.get("success"):
             result = reviewed
         else:
-            result = _apply_candidate(candidate_store.get(candidate_id) or candidate, reason)
+            result = _apply_candidate(candidate_store, candidate_store.get(candidate_id) or candidate, reason)
+    elif command == "reject":
+        result = candidate_store.transition(candidate_id, "rejected", reason=reason)
+    elif command == "supersede":
+        result = candidate_store.transition(candidate_id, "superseded", reason=reason)
     else:
-        status = {"reject": "rejected", "supersede": "superseded"}.get(command, command)
-        result = candidate_store.transition(candidate_id, status, reason=reason)
+        print(f"Unknown candidate command: {command}")
+        return 2
+
     if result.get("success"):
         print(f"Candidate {candidate_id}: {result.get('status', command)}")
         return 0
     print(f"Candidate {candidate_id} failed: {result.get('error', 'unknown error')}")
     return 1
+

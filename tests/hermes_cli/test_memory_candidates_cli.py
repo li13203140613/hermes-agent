@@ -72,3 +72,68 @@ def test_reject_candidate_closes_without_touching_memory(tmp_path, monkeypatch, 
     assert memory.read_text(encoding="utf-8") == "BASELINE\n"
     assert CandidateStore(tmp_path / "memories" / "candidates").get(candidate["id"])["status"] == "rejected"
     assert "rejected" in capsys.readouterr().out
+
+
+def test_replace_candidate_is_pinned_to_reviewed_entry(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from hermes_cli.memory_candidates import dispatch_candidate_command
+    from tools.memory_candidates import CandidateStore
+
+    memory = tmp_path / "memories" / "MEMORY.md"
+    memory.parent.mkdir(parents=True)
+    memory.write_text("Reviewed entry\n\n§\n\nA stable entry\n", encoding="utf-8")
+    candidate = CandidateStore(tmp_path / "memories" / "candidates").create(
+        target="memory",
+        action="replace",
+        proposed_content="Updated reviewed entry",
+        match_text="Reviewed entry",
+        source={"obsidian_source_ref": "source.md"},
+        reason="test stale protection",
+        confidence="high",
+        created_by="test",
+    )
+    memory.write_text("Changed entry\n\n§\n\nA newer Reviewed entry exists\n", encoding="utf-8")
+    args = argparse.Namespace(
+        candidate_command="approve",
+        candidate_id=candidate["id"],
+        reason="human approval",
+        yes=True,
+    )
+
+    assert dispatch_candidate_command(args) == 1
+    assert memory.read_text(encoding="utf-8") == "Changed entry\n\n§\n\nA newer Reviewed entry exists\n"
+    assert CandidateStore(tmp_path / "memories" / "candidates").get(candidate["id"])["status"] == "approved"
+    assert "entry changed since it was staged" in capsys.readouterr().out.lower()
+
+
+def test_approved_candidate_can_be_recovered_after_interrupted_apply(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from hermes_cli.memory_candidates import dispatch_candidate_command
+    from tools.memory_candidates import CandidateStore
+
+    memory = tmp_path / "memories" / "MEMORY.md"
+    memory.parent.mkdir(parents=True)
+    memory.write_text("Reviewed entry\n", encoding="utf-8")
+    store = CandidateStore(tmp_path / "memories" / "candidates")
+    candidate = store.create(
+        target="memory",
+        action="replace",
+        proposed_content="Updated reviewed entry",
+        match_text="Reviewed entry",
+        source={"obsidian_source_ref": "source.md"},
+        reason="test recovery",
+        confidence="high",
+        created_by="test",
+    )
+    assert store.transition(candidate["id"], "approved", reason="interrupted")['success']
+
+    args = argparse.Namespace(
+        candidate_command="approve",
+        candidate_id=candidate["id"],
+        reason="resume apply",
+        yes=True,
+    )
+    assert dispatch_candidate_command(args) == 0
+    assert "Updated reviewed entry" in memory.read_text(encoding="utf-8")
+    assert store.get(candidate["id"])["status"] == "applied"
+    assert "applied" in capsys.readouterr().out
