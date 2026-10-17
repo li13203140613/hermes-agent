@@ -1082,13 +1082,9 @@ def build_turn_context(
     # remember something.  This state is turn-scoped so a cached gateway agent
     # cannot carry authorization into the next message.
     agent._current_user_message = user_message if isinstance(user_message, str) else ""
-    normalized_memory_request = " ".join(agent._current_user_message.casefold().split())
-    agent._memory_write_explicit_authorized = any(
-        phrase in normalized_memory_request
-        for phrase in (
-            "记住", "保存到长期记忆", "写入长期记忆", "以后按这个执行",
-            "remember this", "save this to memory", "store this in memory",
-        )
+    from agent.inline_tool_executors import _has_explicit_memory_save_intent
+    agent._memory_write_explicit_authorized = _has_explicit_memory_save_intent(
+        agent._current_user_message
     )
 
     effective_task_id, turn_id = _bind_turn_identity(

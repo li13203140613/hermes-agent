@@ -4,8 +4,12 @@ from types import SimpleNamespace
 
 
 def test_memory_write_mode_defaults_to_candidate_and_respects_explicit_request():
-    from agent.inline_tool_executors import _memory_write_mode
+    from agent.inline_tool_executors import _has_explicit_memory_save_intent, _memory_write_mode
 
+    assert _has_explicit_memory_save_intent("请记住这个规则")
+    assert _has_explicit_memory_save_intent("save this to memory")
+    assert not _has_explicit_memory_save_intent("不要记住这句话")
+    assert not _has_explicit_memory_save_intent("do not save this to memory")
     assert _memory_write_mode(SimpleNamespace(_memory_write_context="foreground",
                                               _memory_write_explicit_authorized=False)) == "candidate"
     assert _memory_write_mode(SimpleNamespace(_memory_write_context="foreground",

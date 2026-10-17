@@ -17,6 +17,25 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from tools.arg_coercion import coerce_tool_args
 
 
+_EXPLICIT_MEMORY_SAVE_PHRASES = (
+    "记住", "保存到长期记忆", "写入长期记忆", "以后按这个执行",
+    "remember this", "save this to memory", "store this in memory",
+)
+_NEGATED_MEMORY_SAVE_PHRASES = (
+    "不要记住", "别记住", "不要保存到长期记忆", "不要写入长期记忆",
+    "don't remember", "do not remember", "don't save this to memory",
+    "do not save this to memory", "don't store this in memory",
+    "do not store this in memory",
+)
+
+
+def _has_explicit_memory_save_intent(user_message: str) -> bool:
+    normalized = " ".join((user_message or "").casefold().split())
+    if any(phrase in normalized for phrase in _NEGATED_MEMORY_SAVE_PHRASES):
+        return False
+    return any(phrase in normalized for phrase in _EXPLICIT_MEMORY_SAVE_PHRASES)
+
+
 def _memory_write_mode(agent) -> str:
     if getattr(agent, "_memory_write_context", "foreground") == "background_review":
         return "candidate"
