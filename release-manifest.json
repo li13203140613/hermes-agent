@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "tag": "v0.21.7-memory-candidates-r1",
+  "version": "v0.21.7-memory-candidates-r1",
+  "source_ref": "release/v0.21.7-memory-candidates",
+  "source_commit": "377392a9ddfe178083a668e8302a6930188be909",
+  "independent_snapshot": true,
+  "artifact_kind": "tagged-source-with-portable-launcher",
+  "entrypoint": ".hermes/bin/hermes",
+  "install_stamp": "install-stamp.json",
+  "release_switch": "scripts/hermes_release_switch.py",
+  "switch_command": "python scripts/hermes_release_switch.py",
+  "rollback_command": "python scripts/hermes_release_switch.py rollback --current <current> --wrapper <wrapper> --history <history>",
+  "shared_runtime": "local-venv"
+}

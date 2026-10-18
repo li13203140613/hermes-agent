@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "commit": "377392a9ddfe178083a668e8302a6930188be909",
+  "commitDate": 1792238124,
+  "branch": "release/v0.21.7-memory-candidates",
+  "builtAt": "2026-10-18T04:36:01.899739+00:00",
+  "dirty": false,
+  "source": "local",
+  "distribution": "apt-termux",
+  "updateMechanism": "external",
+  "baseVersion": "0.21.7",
+  "displayVersion": "0.21.7-memory-candidates-r1",
+  "distance": 0,
+  "payload": "runtime",
+  "tag": "v0.21.7-memory-candidates-r1"
+}
